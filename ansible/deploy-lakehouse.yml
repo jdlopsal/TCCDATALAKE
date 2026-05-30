@@ -1,0 +1,653 @@
+---
+###############################################################################
+# 1. PROVISIÓN DE LAS 3 INSTANCIAS EN AWS
+###############################################################################
+- name: "Provisión del Clúster Lakehouse"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    instance_type: t3.small
+    image: ami-0c7217cdde317cfec        # AMI de Ubuntu 22.04 LTS
+    subnet_id: subnet-2bfb6c4f          # Tu subred del laboratorio
+    id: "90"                            # Tu ID de alumno (alucloud90)
+  tasks:
+    - name: AWS EC2 - Crear las 3 instancias t3.small simultáneamente
+      ec2:
+        keypair: "alucloud{{ id }}-keypair"
+        group: "gs-aws-{{ id }}"
+        instance_type: "{{ instance_type }}"
+        image: "{{ image }}"
+        wait: true
+        count: 3
+        vpc_subnet_id: "{{ subnet_id }}"
+        region: "us-east-1"
+        instance_tags:
+          ansible: "proyecto-dgt"
+      register: ec2vms
+      run_once: true
+
+    # -------------------------------------------------------------------
+    # Asignación de cada instancia a su grupo de rol por índice:
+    #   [0] → Servidor 1: Capa de Ingestión   (Kafka Broker + Zookeeper)
+    #   [1] → Servidor 2: Capa de Almacenamiento (MinIO + Kafka Connect + Hudi)
+    #   [2] → Servidor 3: Capa Analítica      (Trino)
+    # -------------------------------------------------------------------
+    - name: Inventario - Asignar Servidor 1 al grupo de Ingestión (Kafka)
+      add_host:
+        hostname: "{{ ec2vms.instances[0].public_ip }}"
+        groupname: ingestion_host
+        private_ip: "{{ ec2vms.instances[0].private_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/alucloud{{ id }}-priv.pem"
+        ansible_ssh_extra_args: "-o StrictHostKeyChecking=no"
+
+    - name: Inventario - Asignar Servidor 2 al grupo de Almacenamiento (MinIO + Hudi)
+      add_host:
+        hostname: "{{ ec2vms.instances[1].public_ip }}"
+        groupname: storage_host
+        private_ip: "{{ ec2vms.instances[1].private_ip }}"
+        # Pasamos la IP privada del broker para que Kafka Connect sepa dónde conectarse
+        kafka_broker_ip: "{{ ec2vms.instances[0].private_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/alucloud{{ id }}-priv.pem"
+        ansible_ssh_extra_args: "-o StrictHostKeyChecking=no"
+
+    - name: Inventario - Asignar Servidor 3 al grupo Analítico (Trino)
+      add_host:
+        hostname: "{{ ec2vms.instances[2].public_ip }}"
+        groupname: analytics_host
+        private_ip: "{{ ec2vms.instances[2].private_ip }}"
+        # Trino necesita saber dónde está MinIO para leer los datos Hudi
+        minio_server_ip: "{{ ec2vms.instances[1].private_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/alucloud{{ id }}-priv.pem"
+        ansible_ssh_extra_args: "-o StrictHostKeyChecking=no"
+
+    - name: Red - Esperar a que el puerto SSH de los 3 servidores esté listo
+      wait_for:
+        host: "{{ item.public_dns_name }}"
+        port: 22
+        delay: 30
+        timeout: 450
+        state: started
+      with_items: "{{ ec2vms.instances }}"
+
+
+###############################################################################
+# 2A. SERVIDOR 1 — CAPA DE INGESTIÓN: Zookeeper + Apache Kafka Broker
+#     Responsable: Compañero
+###############################################################################
+- name: "Servidor 1 - Instalación de Java, Zookeeper y Kafka Broker"
+  hosts: ingestion_host
+  become: yes
+  gather_facts: true
+  vars:
+    kafka_version: "2.13-3.5.0"
+    kafka_home: "/opt/kafka_{{ kafka_version }}"
+    kafka_data_dir: "/data/kafka-logs"
+
+  tasks:
+    - name: Wait for cloud-init to finish
+      wait_for:
+        path: /var/log/cloud-init.log
+        timeout: 300
+        search_regex: "final-message"
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # OPTIMIZACIÓN DE HARDWARE
+    # -------------------------------------------------------------------------
+    - name: Optimización - Verificar si ya existe un archivo Swap activo
+      command: swapon --show
+      register: swap_exist
+      changed_when: false
+
+    - name: Optimización - Crear y activar un archivo Swap de 4GB
+      shell: |
+        fallocate -l 4G /swapfile
+        chmod 600 /swapfile
+        mkswap /swapfile
+        swapon /swapfile
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      when: swap_exist.stdout == ""
+
+    # -------------------------------------------------------------------------
+    # JAVA 11 (PREREQUISITO DE KAFKA)
+    # -------------------------------------------------------------------------
+    - name: Java - Actualizar caché APT
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Java - Instalar OpenJDK 11 (JRE headless para ahorrar RAM)
+      apt:
+        name: openjdk-11-jre-headless
+        state: present
+
+    - name: Java - Verificar instalación
+      command: java -version
+      register: java_version
+      changed_when: false
+
+    # -------------------------------------------------------------------------
+    # APACHE KAFKA (INCLUYE ZOOKEEPER INTEGRADO)
+    # -------------------------------------------------------------------------
+    - name: Kafka - Descargar el paquete binario oficial de Apache
+      get_url:
+        url: "https://archive.apache.org/dist/kafka/3.5.0/kafka_{{ kafka_version }}.tgz"
+        dest: "/tmp/kafka_{{ kafka_version }}.tgz"
+        timeout: 120
+
+    - name: Kafka - Descomprimir el paquete en /opt
+      unarchive:
+        src: "/tmp/kafka_{{ kafka_version }}.tgz"
+        dest: /opt/
+        remote_src: yes
+        creates: "{{ kafka_home }}"
+
+    - name: Kafka - Crear directorio de datos para los logs de Kafka
+      file:
+        path: "{{ kafka_data_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Kafka - Configurar server.properties con la IP privada del broker
+      lineinfile:
+        path: "{{ kafka_home }}/config/server.properties"
+        regexp: "^#?{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: "broker.id",            value: "1" }
+        - { key: "log.dirs",             value: "{{ kafka_data_dir }}" }
+        - { key: "num.partitions",       value: "3" }
+        - { key: "log.retention.hours",  value: "48" }
+        # Escuchar en todas las interfaces; anunciarse con la IP privada
+        - { key: "listeners",            value: "PLAINTEXT://0.0.0.0:9092" }
+        - { key: "advertised.listeners", value: "PLAINTEXT://{{ hostvars[inventory_hostname]['private_ip'] }}:9092" }
+        # Tópico interno de Kafka Connect (Servidor 2) con factor de replicación 1 (solo 1 broker)
+        - { key: "offsets.topic.replication.factor",      value: "1" }
+        - { key: "transaction.state.log.replication.factor", value: "1" }
+        - { key: "transaction.state.log.min.isr",         value: "1" }
+
+    # -------------------------------------------------------------------------
+    # ARRANQUE DE ZOOKEEPER Y KAFKA BROKER COMO SERVICIOS SYSTEMD
+    # -------------------------------------------------------------------------
+    - name: Systemd - Crear unit file para Zookeeper
+      copy:
+        dest: /etc/systemd/system/zookeeper.service
+        content: |
+          [Unit]
+          Description=Apache Zookeeper (requerido por Kafka)
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=root
+          Environment="KAFKA_HEAP_OPTS=-Xmx256M -Xms256M"
+          ExecStart={{ kafka_home }}/bin/zookeeper-server-start.sh {{ kafka_home }}/config/zookeeper.properties
+          ExecStop={{ kafka_home }}/bin/zookeeper-server-stop.sh
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Systemd - Crear unit file para Kafka Broker
+      copy:
+        dest: /etc/systemd/system/kafka.service
+        content: |
+          [Unit]
+          Description=Apache Kafka Broker - Capa de Ingestión DGT
+          After=network.target zookeeper.service
+          Requires=zookeeper.service
+
+          [Service]
+          Type=simple
+          User=root
+          Environment="KAFKA_HEAP_OPTS=-Xmx512M -Xms512M"
+          ExecStart={{ kafka_home }}/bin/kafka-server-start.sh {{ kafka_home }}/config/server.properties
+          ExecStop={{ kafka_home }}/bin/kafka-server-stop.sh
+          Restart=on-failure
+          RestartSec=15
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Systemd - Recargar daemon y habilitar + arrancar Zookeeper
+      systemd:
+        name: zookeeper
+        daemon_reload: yes
+        enabled: yes
+        state: started
+
+    - name: Systemd - Habilitar y arrancar Kafka Broker
+      systemd:
+        name: kafka
+        enabled: yes
+        state: started
+
+    - name: Kafka - Esperar a que el puerto 9092 esté escuchando (máx. 60s)
+      wait_for:
+        port: 9092
+        delay: 10
+        timeout: 60
+        state: started
+
+    # -------------------------------------------------------------------------
+    # CREACIÓN DEL TÓPICO DE DATOS DE LA DGT
+    # -------------------------------------------------------------------------
+    - name: Kafka - Crear el tópico dgt.censo.conductores (3 particiones)
+      command: >
+        {{ kafka_home }}/bin/kafka-topics.sh
+        --create
+        --if-not-exists
+        --bootstrap-server localhost:9092
+        --replication-factor 1
+        --partitions 3
+        --topic dgt.censo.conductores
+      register: topic_result
+      changed_when: "'Created topic' in topic_result.stdout"
+
+
+###############################################################################
+# 2B. SERVIDOR 2 — CAPA DE ALMACENAMIENTO: MinIO + Kafka Connect + Apache Hudi
+#     Responsable: Tú
+###############################################################################
+- name: "Servidor 2 - Instalación de MinIO, Kafka Connect y Apache Hudi"
+  hosts: storage_host
+  become: yes
+  gather_facts: true
+  vars:
+    minio_root_user: "admin_dgt"
+    minio_root_password: "DGT_Secret_Password_2026"
+    minio_data_dir: "/data/dgt-lakehouse"
+    kafka_version: "2.13-3.5.0"
+    kafka_home: "/opt/kafka_{{ kafka_version }}"
+
+  tasks:
+    - name: Wait for cloud-init to finish
+      wait_for:
+        path: /var/log/cloud-init.log
+        timeout: 300
+        search_regex: "final-message"
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # OPTIMIZACIÓN DE HARDWARE
+    # -------------------------------------------------------------------------
+    - name: Optimización - Verificar si ya existe un archivo Swap activo
+      command: swapon --show
+      register: swap_exist
+      changed_when: false
+
+    - name: Optimización - Crear y activar un archivo Swap de 4GB
+      shell: |
+        fallocate -l 4G /swapfile
+        chmod 600 /swapfile
+        mkswap /swapfile
+        swapon /swapfile
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      when: swap_exist.stdout == ""
+
+    # -------------------------------------------------------------------------
+    # JAVA 11 (PREREQUISITO DE KAFKA CONNECT)
+    # -------------------------------------------------------------------------
+    - name: Java - Actualizar caché APT
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Java - Instalar OpenJDK 11
+      apt:
+        name: openjdk-11-jre-headless
+        state: present
+
+    # -------------------------------------------------------------------------
+    # APACHE KAFKA (SOLO PARA USAR KAFKA CONNECT, NO COMO BROKER)
+    # -------------------------------------------------------------------------
+    - name: Kafka - Descargar el paquete binario oficial de Apache
+      get_url:
+        url: "https://archive.apache.org/dist/kafka/3.5.0/kafka_{{ kafka_version }}.tgz"
+        dest: "/tmp/kafka_{{ kafka_version }}.tgz"
+        timeout: 120
+
+    - name: Kafka - Descomprimir el paquete en /opt
+      unarchive:
+        src: "/tmp/kafka_{{ kafka_version }}.tgz"
+        dest: /opt/
+        remote_src: yes
+        creates: "{{ kafka_home }}"
+
+    - name: Kafka Connect - Configurar connect-standalone.properties apuntando al broker del Servidor 1
+      lineinfile:
+        path: "{{ kafka_home }}/config/connect-standalone.properties"
+        regexp: "^#?{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: "bootstrap.servers",                         value: "{{ hostvars[inventory_hostname]['kafka_broker_ip'] }}:9092" }
+        - { key: "key.converter",                             value: "org.apache.kafka.connect.json.JsonConverter" }
+        - { key: "value.converter",                           value: "org.apache.kafka.connect.json.JsonConverter" }
+        - { key: "key.converter.schemas.enable",              value: "false" }
+        - { key: "value.converter.schemas.enable",            value: "false" }
+        - { key: "offset.storage.file.filename",              value: "/tmp/connect.offsets" }
+        - { key: "offset.flush.interval.ms",                  value: "10000" }
+        # Factor de replicación 1 porque el clúster tiene 1 solo broker
+        - { key: "offset.storage.replication.factor",         value: "1" }
+        - { key: "config.storage.replication.factor",         value: "1" }
+        - { key: "status.storage.replication.factor",         value: "1" }
+
+    # -------------------------------------------------------------------------
+    # MINIO — OBJECT STORAGE (SIMULA AWS S3)
+    # -------------------------------------------------------------------------
+    - name: MinIO - Descargar el binario oficial optimizado para Linux x86_64
+      get_url:
+        url: https://dl.min.io/server/minio/release/linux-amd64/minio
+        dest: /usr/local/bin/minio
+        mode: '0755'
+
+    - name: MinIO - Crear directorio físico para el almacenamiento elástico del Censo DGT
+      file:
+        path: "{{ minio_data_dir }}"
+        state: directory
+        mode: '0777'
+
+    - name: MinIO - Crear archivo de entorno con credenciales
+      copy:
+        dest: /etc/minio.env
+        content: |
+          MINIO_ROOT_USER={{ minio_root_user }}
+          MINIO_ROOT_PASSWORD={{ minio_root_password }}
+        mode: '0600'
+
+    - name: MinIO - Crear unit file systemd para arranque automático
+      copy:
+        dest: /etc/systemd/system/minio.service
+        content: |
+          [Unit]
+          Description=MinIO Object Storage - Capa de Almacenamiento DGT
+          After=network.target
+
+          [Service]
+          Type=simple
+          EnvironmentFile=/etc/minio.env
+          ExecStart=/usr/local/bin/minio server {{ minio_data_dir }} --address :9000
+          Restart=on-failure
+          RestartSec=10
+          StandardOutput=append:/var/log/minio.log
+          StandardError=append:/var/log/minio.log
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: MinIO - Habilitar y arrancar el servicio
+      systemd:
+        name: minio
+        daemon_reload: yes
+        enabled: yes
+        state: started
+
+    - name: MinIO - Esperar a que el puerto 9000 esté escuchando
+      wait_for:
+        port: 9000
+        delay: 5
+        timeout: 60
+        state: started
+
+    # -------------------------------------------------------------------------
+    # APACHE HUDI (VÍA KAFKA CONNECT)
+    # -------------------------------------------------------------------------
+    - name: Lakehouse - Crear archivo de propiedades para el conector Hudi Sink
+      copy:
+        dest: "{{ kafka_home }}/config/hudi-sink.properties"
+        content: |
+          # Propiedades del conector nativo de Apache Hudi
+          name=hudi-sink-dgt
+          connector.class=org.apache.hudi.connect.HoodieSinkConnector
+          tasks.max=1
+          topics=dgt.censo.conductores
+
+          # Configuración del Data Lakehouse transaccional
+          hoodie.table.name=censo_conductores_hudi
+          hoodie.base.path=s3a://dgt-lakehouse/silver/censo_hudi
+
+          # Definición de Clave Primaria y Particionamiento Temporal
+          hoodie.datasource.write.recordkey.field=COD_PROVINCIA,IND_SEXO,EDAD
+          hoodie.datasource.write.partitionpath.field=anyo,mes
+
+          # Credenciales de acceso al Object Storage (MinIO simulando AWS S3)
+          hoodie.connect.s3.endpoint=http://localhost:9000
+          hoodie.connect.s3.access.key={{ minio_root_user }}
+          hoodie.connect.s3.secret.key={{ minio_root_password }}
+        mode: '0644'
+
+    - name: Lakehouse - Iniciar Kafka Connect con conector Hudi Sink (memoria limitada a 512MB)
+      shell: >
+        nohup {{ kafka_home }}/bin/connect-standalone.sh
+        {{ kafka_home }}/config/connect-standalone.properties
+        {{ kafka_home }}/config/hudi-sink.properties
+        > /var/log/kafka-connect-hudi.log 2>&1 &
+      environment:
+        KAFKA_HEAP_OPTS: "-Xmx512M -Xms512M"
+
+
+###############################################################################
+# 2C. SERVIDOR 3 — CAPA ANALÍTICA: Trino (Motor SQL distribuido)
+#     Responsable: Compañero
+###############################################################################
+- name: "Servidor 3 - Instalación y Configuración de Trino"
+  hosts: analytics_host
+  become: yes
+  gather_facts: true
+  vars:
+    trino_version: "396"
+    trino_home: "/opt/trino-server-{{ trino_version }}"
+    trino_data_dir: "/data/trino"
+    trino_coordinator_port: 8080
+    minio_root_user: "admin_dgt"
+    minio_root_password: "DGT_Secret_Password_2026"
+
+  tasks:
+    - name: Wait for cloud-init to finish
+      wait_for:
+        path: /var/log/cloud-init.log
+        timeout: 300
+        search_regex: "final-message"
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # OPTIMIZACIÓN DE HARDWARE
+    # -------------------------------------------------------------------------
+    - name: Optimización - Verificar si ya existe un archivo Swap activo
+      command: swapon --show
+      register: swap_exist
+      changed_when: false
+
+    - name: Optimización - Crear y activar un archivo Swap de 2GB (Servidor 3 necesita espacio para Trino)
+      shell: |
+        fallocate -l 2G /swapfile
+        chmod 600 /swapfile
+        mkswap /swapfile
+        swapon /swapfile
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      when: swap_exist.stdout == ""
+
+    # -------------------------------------------------------------------------
+    # JAVA 11 (TRINO 396 ES COMPATIBLE CON JAVA 11)
+    # -------------------------------------------------------------------------
+    - name: Java - Actualizar caché APT
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Java - Instalar OpenJDK 11
+      apt:
+        name: openjdk-11-jre-headless
+        state: present
+
+    # -------------------------------------------------------------------------
+    # PYTHON (PARA EL LAUNCHER DE TRINO)
+    # -------------------------------------------------------------------------
+    - name: Python - Instalar python3 (requerido por el launcher de Trino)
+      apt:
+        name: python3
+        state: present
+
+    # -------------------------------------------------------------------------
+    # DESCARGA E INSTALACIÓN DE TRINO
+    # -------------------------------------------------------------------------
+    - name: Trino - Descargar el paquete tarball desde la CDN oficial de Trino
+      get_url:
+        url: "https://repo1.maven.org/maven2/io/trino/trino-server/{{ trino_version }}/trino-server-{{ trino_version }}.tar.gz"
+        dest: "/tmp/trino-server-{{ trino_version }}.tar.gz"
+        timeout: 300
+
+    - name: Trino - Descomprimir el paquete en /opt
+      unarchive:
+        src: "/tmp/trino-server-{{ trino_version }}.tar.gz"
+        dest: /opt/
+        remote_src: yes
+        creates: "{{ trino_home }}"
+
+    - name: Trino - Eliminar el tarball para liberar espacio en disco
+      file:
+        path: "/tmp/trino-server-{{ trino_version }}.tar.gz"
+        state: absent
+
+    # -------------------------------------------------------------------------
+    # CONFIGURACIÓN DE TRINO (MODO STANDALONE: COORDINATOR + WORKER EN 1 NODO)
+    # -------------------------------------------------------------------------
+    - name: Trino - Crear directorios de configuración y datos
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - "{{ trino_home }}/etc"
+        - "{{ trino_home }}/etc/catalog"
+        - "{{ trino_data_dir }}"
+
+    - name: Trino - Crear node.properties (identidad del nodo)
+      copy:
+        dest: "{{ trino_home }}/etc/node.properties"
+        content: |
+          node.environment=dgt-lakehouse
+          node.id=trino-analytics-node-1
+          node.data-dir={{ trino_data_dir }}
+        mode: '0644'
+
+    - name: Trino - Crear jvm.config limitando la memoria JVM para t3.small
+      copy:
+        dest: "{{ trino_home }}/etc/jvm.config"
+        content: |
+          -server
+          -Xmx1G
+          -XX:InitialRAMPercentage=80
+          -XX:MaxRAMPercentage=80
+          -XX:G1HeapRegionSize=32M
+          -XX:+ExplicitGCInvokesConcurrent
+          -XX:+HeapDumpOnOutOfMemoryError
+          -XX:ReservedCodeCacheSize=256M
+          -XX:+UseG1GC
+        mode: '0644'
+
+    - name: Trino - Crear config.properties (modo coordinator + worker en el mismo nodo)
+      copy:
+        dest: "{{ trino_home }}/etc/config.properties"
+        content: |
+          # Trino actúa como coordinator y también procesa queries (nodo único)
+          coordinator=true
+          node-scheduler.include-coordinator=true
+          http-server.http.port={{ trino_coordinator_port }}
+          discovery.uri=http://localhost:{{ trino_coordinator_port }}
+          # Limitar la memoria de queries para no colapsar la t3.small
+          query.max-memory=512MB
+          query.max-memory-per-node=512MB
+        mode: '0644'
+
+    - name: Trino - Crear catálogo Hudi apuntando al MinIO del Servidor 2
+      copy:
+        dest: "{{ trino_home }}/etc/catalog/hudi.properties"
+        content: |
+          # Catálogo Hudi: lee las tablas ACID escritas por Kafka Connect + Hudi en el Servidor 2
+          connector.name=hudi
+
+          # Metastore Hive (requerido por Hudi para descubrir el esquema de las tablas)
+          hive.metastore=file
+          hive.metastore.catalog.dir=s3a://dgt-lakehouse/silver/
+
+          # Conexión con MinIO del Servidor 2 (simulando AWS S3)
+          hive.s3.endpoint=http://{{ hostvars[inventory_hostname]['minio_server_ip'] }}:9000
+          hive.s3.aws-access-key={{ minio_root_user }}
+          hive.s3.aws-secret-key={{ minio_root_password }}
+          hive.s3.path-style-access=true
+          hive.s3.ssl.enabled=false
+        mode: '0644'
+
+    - name: Trino - Crear catálogo TPC-H de prueba (para validar que Trino arranca correctamente)
+      copy:
+        dest: "{{ trino_home }}/etc/catalog/tpch.properties"
+        content: |
+          connector.name=tpch
+        mode: '0644'
+
+    # -------------------------------------------------------------------------
+    # ARRANQUE DE TRINO COMO SERVICIO SYSTEMD
+    # -------------------------------------------------------------------------
+    - name: Systemd - Crear unit file para Trino
+      copy:
+        dest: /etc/systemd/system/trino.service
+        content: |
+          [Unit]
+          Description=Trino SQL Query Engine - Capa Analítica DGT
+          After=network.target
+
+          [Service]
+          Type=forking
+          User=root
+          ExecStart={{ trino_home }}/bin/launcher start
+          ExecStop={{ trino_home }}/bin/launcher stop
+          PIDFile={{ trino_data_dir }}/var/run/launcher.pid
+          Restart=on-failure
+          RestartSec=15
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Systemd - Habilitar y arrancar Trino
+      systemd:
+        name: trino
+        daemon_reload: yes
+        enabled: yes
+        state: started
+
+    - name: Trino - Esperar a que el puerto {{ trino_coordinator_port }} esté escuchando (máx. 120s)
+      wait_for:
+        port: "{{ trino_coordinator_port }}"
+        delay: 15
+        timeout: 120
+        state: started
+
+    # -------------------------------------------------------------------------
+    # DESCARGA DEL CLIENTE CLI DE TRINO (PARA LANZAR QUERIES DESDE CONSOLA)
+    # -------------------------------------------------------------------------
+    - name: Trino CLI - Descargar el cliente de línea de comandos
+      get_url:
+        url: "https://repo1.maven.org/maven2/io/trino/trino-cli/{{ trino_version }}/trino-cli-{{ trino_version }}-executable.jar"
+        dest: /usr/local/bin/trino
+        mode: '0755'
+
+    - name: Trino CLI - Verificar conexión con una query de prueba al catálogo TPC-H
+      command: >
+        /usr/local/bin/trino
+        --server http://localhost:{{ trino_coordinator_port }}
+        --execute "SELECT count(*) FROM tpch.tiny.nation"
+      register: trino_test
+      changed_when: false
+      retries: 5
+      delay: 10
+      until: trino_test.rc == 0
